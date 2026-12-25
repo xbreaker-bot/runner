@@ -24,6 +24,36 @@ env:
   ANSIBLE_COLLECTIONS_PATH: /tmp/collections
 
 jobs:
+  secret-scan:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6.0.2
+        with:
+          repository: ${{ secrets.ENV_REPOSITORY }}
+          ref: ${{ github.event.inputs.commit }}
+          token: ${{ secrets.GH_BOT_WORKFLOW_TOKEN }}
+          fetch-depth: 1
+
+      - name: Install gitleaks (pinned version + sha256)
+        run: |
+          set -euo pipefail
+          VERSION='v8.30.1'
+          ASSET='gitleaks_8.30.1_linux_x64.tar.gz'
+          SHA256='551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
+          curl -sSfL --retry 3 -o "${RUNNER_TEMP}/${ASSET}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/${VERSION}/${ASSET}"
+          echo "${SHA256}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${RUNNER_TEMP}" gitleaks
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/gitleaks" version
+
+      - name: Scan working tree for plaintext secrets
+        run: |
+          set -euo pipefail
+          gitleaks dir "${GITHUB_WORKSPACE}" --redact --no-banner --no-color --exit-code 1
+
   prepare:
     runs-on: ubuntu-latest
     outputs:
@@ -55,7 +85,7 @@ jobs:
 
   deploy-container:
     name: ${{ matrix.server.vmid }} - ${{ matrix.server.tag }}
-    needs: prepare
+    needs: [prepare, secret-scan]
     runs-on: ubuntu-latest
     strategy:
       max-parallel: 1
@@ -86,53 +116,38 @@ jobs:
           mkdir -p $ANSIBLE_COLLECTIONS_PATH
           ansible-galaxy collection install -r ansible/requirements.yml -p $ANSIBLE_COLLECTIONS_PATH
 
-      - name: Prepare hash
-        env:
-          PROXMOX_PGBACKWEBPASS: ${{ secrets.ENV_PROXMOX_PGBACKWEBPASS }}
-        run: |
-          HASHED_PASSWORD=$(python ansible/files/bcrypt_hash.py <<< "$PROXMOX_PGBACKWEBPASS")
-          sed -i "s|'HASH_VAR'|'$HASHED_PASSWORD'|g" ansible/files/pgbackweb_init.sql
-
-      - name: Create vault file
-        run: |
-          mkdir -p ansible/vars
-          cat > ansible/vars/vault.yml << EOF
-          proxmox_host: ${{ secrets.ENV_PROXMOX_HOST }}
-          proxmox_port: ${{ secrets.ENV_PROXMOX_PORT }}
-          proxmox_api_user: ${{ secrets.ENV_PROXMOX_USER }}
-          proxmox_api_token_id: ${{ secrets.ENV_PROXMOX_TOKEN_ID }}
-          proxmox_api_token_secret: ${{ secrets.ENV_PROXMOX_TOKEN_SECRET }}
-          postgres_password: ${{ secrets.ENV_POSTGRES_PASSWORD }}
-          proxmox_ssh_private_key: ${{ secrets.ENV_PROXMOX_SSH_PRIVATE_KEY }}
-          certbot_pass: ${{ secrets.ENV_CERTBOT_PASS }}
-          gitea_admin_password: ${{ secrets.ENV_GITEA_PASSWORD }}
-          desired_vmid: ${{ matrix.server.vmid }} 
-          EOF
+      - name: Prepare secrets (SOPS)
+        uses: ./.github/actions/prepare-secrets
+        with:
+          age_key: ${{ secrets.SOPS_AGE_KEY }}
 
       - name: Run Ansible playbook for container
         env:
-          PROXMOX_HOST: ${{ secrets.ENV_PROXMOX_HOST }}
-          PROXMOX_PORT: ${{ secrets.ENV_PROXMOX_PORT }}
-          PROXMOX_NODE: ${{ secrets.ENV_PROXMOX_NODE }}
-          PROXMOX_USER: ${{ secrets.ENV_PROXMOX_USER }}
-          PROXMOX_TOKEN_ID: ${{ secrets.ENV_PROXMOX_TOKEN_ID }}
-          PROXMOX_TOKEN_SECRET: ${{ secrets.ENV_PROXMOX_TOKEN_SECRET }}
           ANSIBLE_COLLECTIONS_PATH: ${{ env.ANSIBLE_COLLECTIONS_PATH }}
-          PROXMOX_VALIDATE_CERTS: false
         run: |
           cd ansible
           chmod +x ./ansible-runner.sh
+          # desired_vmid больше не часть vault — передаётся extra-vars
           if [ "${{ github.event.inputs.debug }}" == "yes" ]; then
+            # -vvvv печатает аргументы задач: только для осознанной отладки
             ./ansible-runner.sh playbook.yml \
               -i inventory/proxmox.yml \
+              -e "desired_vmid=${{ matrix.server.vmid }}" \
               -vvvv
           else
             ./ansible-runner.sh playbook.yml \
-              -i inventory/proxmox.yml
+              -i inventory/proxmox.yml \
+              -e "desired_vmid=${{ matrix.server.vmid }}"
           fi
 
+      - name: Cleanup secrets
+        if: always()
+        uses: ./.github/actions/prepare-secrets
+        with:
+          mode: cleanup
+
   postgres-exec:
-    needs: deploy-container
+    needs: [deploy-container, secret-scan]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -167,38 +182,14 @@ jobs:
           mkdir -p $ANSIBLE_COLLECTIONS_PATH
           ansible-galaxy collection install -r ansible/requirements.yml -p $ANSIBLE_COLLECTIONS_PATH
 
-      - name: Prepare hash
-        env:
-          PROXMOX_PGBACKWEBPASS: ${{ secrets.ENV_PROXMOX_PGBACKWEBPASS }}
-        run: |
-          HASHED_PASSWORD=$(python ansible/files/bcrypt_hash.py <<< "$PROXMOX_PGBACKWEBPASS")
-          sed -i "s|'HASH_VAR'|'$HASHED_PASSWORD'|g" ansible/files/pgbackweb_init.sql
-
-      - name: Create vault file
-        run: |
-          mkdir -p ansible/vars
-          cat > ansible/vars/vault.yml << EOF
-          proxmox_host: ${{ secrets.ENV_PROXMOX_HOST }}
-          proxmox_port: ${{ secrets.ENV_PROXMOX_PORT }}
-          proxmox_api_user: ${{ secrets.ENV_PROXMOX_USER }}
-          proxmox_api_token_id: ${{ secrets.ENV_PROXMOX_TOKEN_ID }}
-          proxmox_api_token_secret: ${{ secrets.ENV_PROXMOX_TOKEN_SECRET }}
-          postgres_password: ${{ secrets.ENV_POSTGRES_PASSWORD }}
-          proxmox_ssh_private_key: ${{ secrets.ENV_PROXMOX_SSH_PRIVATE_KEY }}
-          certbot_pass: ${{ secrets.ENV_CERTBOT_PASS }}
-          gitea_admin_password: ${{ secrets.ENV_GITEA_PASSWORD }}
-          EOF
+      - name: Prepare secrets (SOPS)
+        uses: ./.github/actions/prepare-secrets
+        with:
+          age_key: ${{ secrets.SOPS_AGE_KEY }}
 
       - name: Run Ansible playbook postgres-db-executions
         env:
-          PROXMOX_HOST: ${{ secrets.ENV_PROXMOX_HOST }}
-          PROXMOX_PORT: ${{ secrets.ENV_PROXMOX_PORT }}
-          PROXMOX_NODE: ${{ secrets.ENV_PROXMOX_NODE }}
-          PROXMOX_USER: ${{ secrets.ENV_PROXMOX_USER }}
-          PROXMOX_TOKEN_ID: ${{ secrets.ENV_PROXMOX_TOKEN_ID }}
-          PROXMOX_TOKEN_SECRET: ${{ secrets.ENV_PROXMOX_TOKEN_SECRET }}
           ANSIBLE_COLLECTIONS_PATH: ${{ env.ANSIBLE_COLLECTIONS_PATH }}
-          PROXMOX_VALIDATE_CERTS: false
         run: |
           cd ansible
           chmod +x ./ansible-runner.sh
@@ -208,11 +199,17 @@ jobs:
               -vvvv
           else
             ./ansible-runner.sh playbook-postgres.yml \
-              -i inventory/proxmox.yml 
+              -i inventory/proxmox.yml
           fi
 
+      - name: Cleanup secrets
+        if: always()
+        uses: ./.github/actions/prepare-secrets
+        with:
+          mode: cleanup
+
   certificates:
-    needs: postgres-exec
+    needs: [postgres-exec, secret-scan]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -239,32 +236,14 @@ jobs:
           mkdir -p $ANSIBLE_COLLECTIONS_PATH
           ansible-galaxy collection install -r ansible/requirements.yml -p $ANSIBLE_COLLECTIONS_PATH
 
-      - name: Prepare hash
-        env:
-          PROXMOX_PGBACKWEBPASS: ${{ secrets.ENV_PROXMOX_PGBACKWEBPASS }}
-        run: |
-          HASHED_PASSWORD=$(python ansible/files/bcrypt_hash.py <<< "$PROXMOX_PGBACKWEBPASS")
-          sed -i "s|'HASH_VAR'|'$HASHED_PASSWORD'|g" ansible/files/pgbackweb_init.sql
-
-      - name: Create vault file
-        run: |
-          mkdir -p ansible/vars
-          cat > ansible/vars/vault.yml << EOF
-          proxmox_host: ${{ secrets.ENV_PROXMOX_HOST }}
-          proxmox_port: ${{ secrets.ENV_PROXMOX_PORT }}
-          proxmox_api_user: ${{ secrets.ENV_PROXMOX_USER }}
-          proxmox_api_token_id: ${{ secrets.ENV_PROXMOX_TOKEN_ID }}
-          proxmox_api_token_secret: ${{ secrets.ENV_PROXMOX_TOKEN_SECRET }}
-          postgres_password: ${{ secrets.ENV_POSTGRES_PASSWORD }}
-          proxmox_ssh_private_key: ${{ secrets.ENV_PROXMOX_SSH_PRIVATE_KEY }}
-          certbot_pass: ${{ secrets.ENV_CERTBOT_PASS }}
-          gitea_admin_password: ${{ secrets.ENV_GITEA_PASSWORD }}
-          EOF
+      - name: Prepare secrets (SOPS)
+        uses: ./.github/actions/prepare-secrets
+        with:
+          age_key: ${{ secrets.SOPS_AGE_KEY }}
 
       - name: Run Ansible certificate playbook
         env:
           ANSIBLE_COLLECTIONS_PATH: ${{ env.ANSIBLE_COLLECTIONS_PATH }}
-          PROXMOX_VALIDATE_CERTS: false
         run: |
           cd ansible
           chmod +x ./ansible-runner.sh
@@ -276,6 +255,12 @@ jobs:
             ./ansible-runner.sh playbook-certs.yml \
               -i inventory/proxmox.yml
           fi
+
+      - name: Cleanup secrets
+        if: always()
+        uses: ./.github/actions/prepare-secrets
+        with:
+          mode: cleanup
 
       - name: Get commit params
         id: commit-params
