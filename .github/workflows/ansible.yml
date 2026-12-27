@@ -10,6 +10,7 @@ on:
         options:
           - "main"
           - "develop"
+          - "native-ansible"
         default: main
       debug:
         description: Enable debug output
