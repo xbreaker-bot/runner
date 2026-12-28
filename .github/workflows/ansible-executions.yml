@@ -39,41 +39,25 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r ansible/requirements.txt
 
-      - name: Create vault file from secrets
-        run: |
-          mkdir -p ansible/vars
-          cat > ansible/vars/vault.yml << EOF
-          proxmox_host: ${{ secrets.ENV_PROXMOX_HOST }}
-          proxmox_port: ${{ secrets.ENV_PROXMOX_PORT }}
-          proxmox_api_user: ${{ secrets.ENV_PROXMOX_USER }}
-          proxmox_api_token_id: ${{ secrets.ENV_PROXMOX_TOKEN_ID }}
-          proxmox_api_token_secret: ${{ secrets.ENV_PROXMOX_TOKEN_SECRET }}
-          postgres_password: ${{ secrets.ENV_POSTGRES_PASSWORD }}
-          proxmox_ssh_private_key: ${{ secrets.ENV_PROXMOX_SSH_PRIVATE_KEY }}
-          certbot_pass: ${{ secrets.ENV_CERTBOT_PASS }}
-          gitea_admin_password: ${{ secrets.ENV_GITEA_PASSWORD }}
-          EOF
+      - name: Prepare secrets (SOPS)
+        uses: ./.github/actions/prepare-secrets
+        with:
+          age_key: ${{ secrets.SOPS_AGE_KEY }}
 
       - name: Run Ansible playbook
         env:
-          PROXMOX_HOST: ${{ secrets.PROXMOX_HOST }}
-          PROXMOX_PORT: ${{ secrets.PROXMOX_PORT }}
-          PROXMOX_NODE: ${{ secrets.PROXMOX_NODE }}
-          PROXMOX_USER: ${{ secrets.PROXMOX_USER }}
-          PROXMOX_TOKEN_ID: ${{ secrets.PROXMOX_TOKEN_ID }}
-          PROXMOX_TOKEN_SECRET: ${{ secrets.PROXMOX_TOKEN_SECRET }}
           ANSIBLE_COLLECTIONS_PATH: ${{ env.ANSIBLE_COLLECTIONS_PATH }}
-          PROXMOX_VALIDATE_CERTS: false
         run: |
           cd ansible
           chmod +x ./ansible-runner.sh
           ./ansible-runner.sh playbook-executions.yml \
             -i inventory/proxmox.yml
 
-      - name: Clean up vault file
+      - name: Cleanup secrets
         if: always()
-        run: |
-          rm -f ansible/vars/vault.yml
+        uses: ./.github/actions/prepare-secrets
+        with:
+          mode: cleanup
 
       - name: Get commit params
         id: date
@@ -88,4 +72,4 @@ jobs:
           add: '.'
           new_branch: events
           message: 'chore(executions): ansible action run at `${{ steps.date.outputs.date }}`'
-          github_token: ${{ secrets.GH_BOT_WORKFLOW_TOKEN  }}
+          github_token: ${{ secrets.GH_BOT_WORKFLOW_TOKEN }}
