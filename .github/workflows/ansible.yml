@@ -20,6 +20,11 @@ on:
           - "no"
           - "yes"
         default: "no"
+      vmid:
+        description: 'Run only for this VMID (empty = all servers)'
+        required: false
+        type: string
+        default: ''
 
 env:
   ANSIBLE_COLLECTIONS_PATH: /tmp/collections
@@ -59,6 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       servers: ${{ steps.servers.outputs.servers }}
+      run_extra: ${{ steps.servers.outputs.run_extra }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6.0.2
@@ -80,9 +86,35 @@ jobs:
 
       - name: Get servers list
         id: servers
+        env:
+          INPUT_VMID: ${{ github.event.inputs.vmid }}
         run: |
-          SERVERS_JSON=$(python -c "import sys, yaml, json; data = yaml.safe_load(open('ansible/settings.yml')); servers = data['servers']; result = [{'vmid': s['vmid'], 'tag': s['tag']['main']} for s in servers]; print(json.dumps(result))")
-          echo "servers=$SERVERS_JSON" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+
+          import yaml
+
+          with open('ansible/settings.yml') as fh:
+              servers = yaml.safe_load(fh)['servers']
+
+          wanted = os.environ.get('INPUT_VMID', '').strip()
+          if wanted:
+              matched = [s for s in servers if str(s['vmid']) == wanted]
+              if not matched:
+                  print(f'::error::vmid {wanted} не найден в ansible/settings.yml', file=sys.stderr)
+                  sys.exit(1)
+              if len(matched) > 1:
+                  print(f'::error::vmid {wanted} найден несколько раз в ansible/settings.yml', file=sys.stderr)
+                  sys.exit(1)
+              servers = matched
+
+          result = [{'vmid': s['vmid'], 'tag': s['tag']['main']} for s in servers]
+          print('servers=' + json.dumps(result))
+          print('run_extra=' + ('true' if not wanted else 'false'))
+          PY
 
   deploy-container:
     name: ${{ matrix.server.vmid }} - ${{ matrix.server.tag }}
@@ -148,7 +180,8 @@ jobs:
           mode: cleanup
 
   postgres-exec:
-    needs: [deploy-container, secret-scan]
+    needs: [prepare, deploy-container, secret-scan]
+    if: needs.prepare.outputs.run_extra == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -210,7 +243,8 @@ jobs:
           mode: cleanup
 
   certificates:
-    needs: [postgres-exec, secret-scan]
+    needs: [prepare, postgres-exec, secret-scan]
+    if: needs.prepare.outputs.run_extra == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
