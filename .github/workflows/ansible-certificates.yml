@@ -47,6 +47,7 @@ jobs:
           mkdir -p $ANSIBLE_COLLECTIONS_PATH
           ansible-galaxy collection install -r ansible/requirements.yml -p $ANSIBLE_COLLECTIONS_PATH
 
+      # было: «Prepare hash» (bcrypt + sed) и «Create vault file» из ENV_*
       - name: Prepare secrets (SOPS)
         uses: ./.github/actions/prepare-secrets
         with:
@@ -87,7 +88,7 @@ jobs:
         with:
           author_name: ${{ steps.commit-params.outputs.author }}
           author_email: ${{ steps.commit-params.outputs.email }}
-          add: './ansible/settings.yml'
+          add: './ansible/certs-delivery.json'
           new_branch: ${{ inputs.commit }}
           message: 'chore(ansible): ansible action run at `${{ steps.commit-params.outputs.date }}`'
           github_token: ${{ secrets.GH_BOT_WORKFLOW_TOKEN }}
