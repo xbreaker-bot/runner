@@ -173,6 +173,55 @@ jobs:
               -e "desired_vmid=${{ matrix.server.vmid }}"
           fi
 
+      - name: Run Ansible certificate playbook for this container
+        # Прогон по одному vmid доводит сертификаты сразу: без этого шага в новом
+        # LXC /var/lib/traefik/certs/{cert.pem,key.pem} остаются пустыми до
+        # ночного ansible-certificates.yml, и traefik не поднимается с TLS
+        # (OpenCloud и MCP по https не работают). Общий job `certificates` в
+        # этом режиме пропускается (run_extra == 'false').
+        # Секреты расшифрованы шагом «Prepare secrets (SOPS)» выше — второй раз
+        # не расшифровываем; шаг стоит до «Cleanup secrets».
+        if: github.event.inputs.vmid != ''
+        env:
+          ANSIBLE_COLLECTIONS_PATH: ${{ env.ANSIBLE_COLLECTIONS_PATH }}
+        run: |
+          cd ansible
+          chmod +x ./ansible-runner.sh
+          if [ "${{ github.event.inputs.debug }}" == "yes" ]; then
+            ./ansible-runner.sh playbook-certs.yml \
+              -i inventory/proxmox.yml \
+              -e "desired_vmid=${{ matrix.server.vmid }}" \
+              -vvvv
+          else
+            ./ansible-runner.sh playbook-certs.yml \
+              -i inventory/proxmox.yml \
+              -e "desired_vmid=${{ matrix.server.vmid }}"
+          fi
+
+      - name: Get commit params
+        id: commit-params
+        # Метки updated пишет роль proxmox-lxc-certificate, поэтому их надо
+        # закоммитить: иначе следующий ночной прогон заливал бы сертификат снова.
+        if: github.event.inputs.vmid != ''
+        run: |
+          echo "date=$(date +'%F %T')" >> $GITHUB_OUTPUT
+          echo "author=$(git log -n 1 --pretty=format:%an)" >> $GITHUB_OUTPUT
+          echo "email=$(git log -n 1 --pretty=format:%ae)" >> $GITHUB_OUTPUT
+
+      - name: Commit certificate timestamps
+        # Гонки нет: при заданном vmid в matrix ровно один сервер (его выбирает
+        # job prepare), поэтому settings.yml коммитит ровно один job. При пустом
+        # vmid шаг не выполняется, и settings.yml в этом job не меняется.
+        if: github.event.inputs.vmid != ''
+        uses: EndBug/add-and-commit@v9.1.4
+        with:
+          author_name: ${{ steps.commit-params.outputs.author }}
+          author_email: ${{ steps.commit-params.outputs.email }}
+          add: './ansible/settings.yml'
+          new_branch: ${{ github.event.inputs.commit }}
+          message: 'chore(ansible): ansible action run at `${{ steps.commit-params.outputs.date }}`'
+          github_token: ${{ secrets.GH_BOT_WORKFLOW_TOKEN }}
+
       - name: Cleanup secrets
         if: always()
         uses: ./.github/actions/prepare-secrets
