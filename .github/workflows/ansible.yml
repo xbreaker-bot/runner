@@ -10,7 +10,7 @@ on:
         options:
           - "main"
           - "develop"
-          - "native-ansible"
+          - "traefik-migration"
         default: main
       debug:
         description: Enable debug output
